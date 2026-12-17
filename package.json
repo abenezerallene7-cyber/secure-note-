@@ -1,0 +1,11 @@
+{
+  "name": "secure-notes",
+  "private": true,
+  "scripts": {
+    "db:local": "wrangler d1 execute secure-notes-db --local --file=schema.sql",
+    "db:remote": "wrangler d1 execute secure-notes-db --remote --file=schema.sql",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": { "wrangler": "^4" }
+}

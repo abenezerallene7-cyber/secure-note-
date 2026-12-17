@@ -1,0 +1,10 @@
+{
+  "name": "secure-notes",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "./public" },
+  "observability": { "enabled": true },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "secure-notes-db" }
+  ]
+}
