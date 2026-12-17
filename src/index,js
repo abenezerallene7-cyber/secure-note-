@@ -1,0 +1,189 @@
+// Secure Notes on Cloudflare Workers + D1. [Cn] = security control.
+const NAME_RE = /^[A-Za-z0-9_.-]{3,30}$/;            // C6
+const NOTE_MAX = 500, MAX_FAILS = 5, LOCK = 900, HOUR = 3600;
+const ITER = 100000;                                 // Workers PBKDF2 maximum
+const enc = new TextEncoder();
+const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, "0")).join("");
+const rand = () => hex(crypto.getRandomValues(new Uint8Array(32)));
+const sha = async s => hex(await crypto.subtle.digest("SHA-256", enc.encode(s)));
+const now = () => Math.floor(Date.now() / 1000);
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+
+async function hashPw(pw, salt = rand()) {           // C1
+  const key = await crypto.subtle.importKey("raw", enc.encode(pw), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: enc.encode(salt), iterations: ITER }, key, 256);
+  return `${salt}:${hex(bits)}`;
+}
+function same(a, b) {
+  let d = a.length ^ b.length;
+  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+
+const SCHEMA = [
+  "CREATE TABLE IF NOT EXISTS users(\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  username TEXT NOT NULL UNIQUE COLLATE NOCASE,\n  password_hash TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS notes(\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  user_id INTEGER NOT NULL REFERENCES users(id),\n  body TEXT NOT NULL,\n  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+  "CREATE TABLE IF NOT EXISTS sessions(\n  token TEXT PRIMARY KEY,\n  user_id INTEGER NOT NULL REFERENCES users(id),\n  expires INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS login_attempts(\n  key TEXT PRIMARY KEY,\n  fails INTEGER NOT NULL,\n  first_fail INTEGER NOT NULL)"
+];
+let ready = false;
+
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url);
+    const secure = url.protocol === "https:";
+    const pre = secure ? "__Host-" : "";
+    const jar = Object.fromEntries((req.headers.get("Cookie") || "").split(/;\s*/).map(c => c.split("=")));
+    const csrf = jar[pre + "csrf"] || rand();
+    const cookies = [];
+    const setCookie = (n, v, age = HOUR) => cookies.push(      // C4
+      `${pre}${n}=${v}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${secure ? "; Secure" : ""}`);
+    if (!jar[pre + "csrf"]) setCookie("csrf", csrf);
+
+    const finish = (body, status = 200, extra = {}) => {       // C10
+      const h = new Headers({
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "same-origin", "Cache-Control": "no-store",
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains", ...extra,
+      });
+      cookies.forEach(c => h.append("Set-Cookie", c));
+      return new Response(body, { status, headers: h });
+    };
+    const go = to => finish(null, 303, { Location: to });
+    let user = null;
+    const page = (title, html, status = 200, msg = "") => finish(
+      `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Secure Notes</title>
+<link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body><div class="wrap"><header class="top"><span class="brand">Secure Notes</span>
+<button type="button" class="ghost" id="theme-toggle" aria-label="Toggle dark mode">🌓</button>
+${user ? form("/logout", '<button class="ghost" type="submit">Log out</button>', 'class="inline"')
+  : '<span><a href="/login">Log in</a> · <a href="/register">Register</a></span>'}</header>
+${msg ? `<div class="flash">${esc(msg)}</div>` : ""}${html}</div></body></html>`, status);
+    const form = (action, inner, attr = "") =>
+      `<form method="post" action="${action}" ${attr}><input type="hidden" name="csrf_token" value="${esc(csrf)}">${inner}</form>`;
+    const sql = (q, ...p) => env.DB.prepare(q).bind(...p);     // C2
+
+    const auth = (kind, status, msg) => {
+      const reg = kind === "register";
+      const hint = id => (reg ? `<div class="hint" id="${id}"></div>` : "");
+      return page("", `<div class="card"><h1>${reg ? "Create account" : "Log in"}</h1>` + form("/" + kind,
+        `<label>Username<input name="username" ${reg ? 'minlength="3" ' : ""}maxlength="30" required autocomplete="username">${hint("user-hint")}</label>
+<label>Password<span class="pw"><input name="password" type="password" ${reg ? 'minlength="8" ' : ""}maxlength="128" required autocomplete="${reg ? "new" : "current"}-password"><button type="button" class="toggle">Show</button></span>${hint("pass-hint")}</label>
+<button type="submit">${reg ? "Create account" : "Log in"}</button>`, reg ? 'id="register-form"' : "") + "</div>", status, msg);
+    };
+
+    try {
+      if (!ready) {                                  // create tables on first use
+        await env.DB.batch(SCHEMA.map(q => env.DB.prepare(q)));
+        ready = true;
+      }
+      let data;
+      if (req.method === "POST") {
+        const raw = await req.text();
+        if (raw.length > 16384) return page("Error", "", 413, "Request too large.");
+        data = new URLSearchParams(raw);
+        if (!jar[pre + "csrf"] || !same(data.get("csrf_token") || "", csrf))   // C9
+          return page("Error", "", 400, "Bad request.");
+      } else if (req.method !== "GET") return page("Error", "", 405, "Method not allowed.");
+
+      const token = jar[pre + "session"];
+      user = token ? await sql("SELECT user_id FROM sessions WHERE token=? AND expires>?",
+        await sha(token), now()).first() : null;
+      const path = url.pathname;
+
+      if (path === "/") return go(user ? "/notes" : "/login");
+
+      if (path === "/register") {
+        if (!data) return auth("register");
+        const name = (data.get("username") || "").trim(), pw = data.get("password") || "";
+        if (!NAME_RE.test(name)) return auth("register", 200, "Username: 3-30 letters, digits, _ . -");
+        if (pw.length < 8 || pw.length > 128) return auth("register", 200, "Password must be 8-128 characters.");
+        const r = await sql("INSERT OR IGNORE INTO users(username,password_hash) VALUES(?,?)", name, await hashPw(pw)).run();
+        return r.meta.changes ? go("/login?new=1") : auth("register", 200, "Could not create account with those details.");
+      }
+
+      if (path === "/login") {
+        if (!data) return auth("login", 200, url.searchParams.has("new") ? "Account created. Please log in." : "");
+        const name = (data.get("username") || "").slice(0, 30);
+        const pw = (data.get("password") || "").slice(0, 128);
+        const userKey = "user:" + name.toLowerCase();
+        const keys = [userKey, "ip:" + (req.headers.get("CF-Connecting-IP") || "local")];
+        const t = now();
+        // C8: count the attempt first, so parallel guesses cannot slip past the lock
+        const rows = await env.DB.batch(keys.map(k => sql(
+          `INSERT INTO login_attempts(key,fails,first_fail) VALUES(?1,1,?2)
+           ON CONFLICT(key) DO UPDATE SET
+             fails=CASE WHEN ?2-first_fail>?3 THEN 1 ELSE fails+1 END,
+             first_fail=CASE WHEN ?2-first_fail>?3 THEN ?2 ELSE first_fail END
+           RETURNING fails`, k, t, LOCK)));
+        if (rows.some(r => r.results[0].fails > MAX_FAILS))
+          return auth("login", 429, "Too many failed attempts. Try again later.");
+        const row = await sql("SELECT id,password_hash FROM users WHERE username=?", name).first();
+        const stored = row ? row.password_hash : "dummy:0";     // same work either way
+        const ok = same(await hashPw(pw, stored.split(":")[0]), stored);
+        if (!row || !ok) return auth("login", 200, "Invalid username or password.");
+        const fresh = rand();
+        await env.DB.batch([
+          sql("DELETE FROM login_attempts WHERE key=?", userKey),
+          sql("UPDATE login_attempts SET fails=fails-1 WHERE key=?", keys[1]),
+          sql("DELETE FROM sessions WHERE expires<=?", t),
+          sql("INSERT INTO sessions(token,user_id,expires) VALUES(?,?,?)", await sha(fresh), row.id, t + HOUR),
+        ]);
+        setCookie("session", fresh);
+        return go("/notes");
+      }
+
+      if (path === "/logout" && data) {
+        if (token) await sql("DELETE FROM sessions WHERE token=?", await sha(token)).run();
+        setCookie("session", "", 0);
+        return go("/login");
+      }
+
+      const m = path.match(/^\/notes\/(\d{1,15})\/(edit|delete)$/);
+      if (path !== "/notes" && !m) return page("Error", "", 404, "Page not found.");
+      if (!user) return go("/login");
+      const uid = user.user_id;                                  // C5
+      const body = (data?.get("body") || "").replace(/\r\n/g, "\n").trim();
+      const bad = data && (!body || body.length > NOTE_MAX) ? `Note must be 1-${NOTE_MAX} characters.` : "";
+      const editor = (action, value, label, extra = "") => form(action,
+        `<label><span class="row"><span>Your note</span><span class="counter" id="note-counter">0 / ${NOTE_MAX}</span></span>
+<textarea id="note-body" name="body" maxlength="${NOTE_MAX}" required placeholder="Write something private…">${esc(value)}</textarea></label>
+<button type="submit">${label}</button>${extra}`);
+
+      if (m) {
+        const note = await sql("SELECT id,body FROM notes WHERE id=? AND user_id=?", +m[1], uid).first();
+        if (!note) return page("Error", "", 404, "Page not found.");
+        if (m[2] === "delete") {
+          if (!data) return page("Error", "", 405, "Method not allowed.");
+          await sql("DELETE FROM notes WHERE id=? AND user_id=?", note.id, uid).run();
+          return go("/notes");
+        }
+        if (data && !bad) {
+          await sql("UPDATE notes SET body=? WHERE id=? AND user_id=?", body, note.id, uid).run();
+          return go("/notes");
+        }
+        return page("", '<div class="card"><h1>Edit note</h1>' +
+          editor(path, note.body, "Save changes", ' <a href="/notes">Cancel</a>') + "</div>", 200, bad);
+      }
+
+      if (data && !bad) {
+        await sql("INSERT INTO notes(user_id,body) VALUES(?,?)", uid, body).run();
+        return go("/notes");
+      }
+      const { results } = await sql("SELECT id,body,created_at FROM notes WHERE user_id=? ORDER BY id DESC", uid).all();
+      const list = results.map(n => `<div class="note"><div class="body">${esc(n.body)}</div><div class="actions"><small>${n.created_at} UTC</small>
+<span><a class="btn-link" href="/notes/${n.id}/edit">Edit</a>${form(`/notes/${n.id}/delete`,
+        '<button class="ghost danger" type="submit">Delete</button>', 'class="inline" data-confirm="Delete this note?"')}</span></div></div>`).join("");
+      return page("", `<div class="card"><h1>New note</h1>${editor("/notes", "", "Add note")}</div>
+<div class="meta"><strong>Your notes (${results.length})</strong><input id="note-filter" type="search" placeholder="Search your notes"></div>` +
+        (list || '<p class="empty">No notes yet.</p>'), 200, bad);
+    } catch (e) {                                                // C7
+      console.error(e);
+      return page("Error", "", 500, "Something went wrong.");
+    }
+  },
+};
